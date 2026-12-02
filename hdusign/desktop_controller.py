@@ -919,7 +919,15 @@ class Controller(QObject):
             self.closeReady.emit()
             return
         if kind == "monitor":
-            self._task_publish(transcriptHint="请查看活动记录后重试。" if failed else "监控已停止，可选择课程开始下一次监控。")
+            if failed:
+                # The badge only says "监控异常"; show what actually failed
+                # (ended / not started yet / login lost / audio layer).
+                detail = "" if isinstance(result, int) else str(result).strip()
+                detail = " ".join(detail.split())[:160]
+                hint = f"监控失败：{detail}" if detail else "监控失败，请查看活动记录后重试。"
+            else:
+                hint = "监控已停止，可选择课程开始下一次监控。"
+            self._task_publish(transcriptHint=hint)
             self._monitor_url, self._monitor_course = None, None
             self._publish(runningTitle="", runningUrl="")
             self._refresh_reservations()
