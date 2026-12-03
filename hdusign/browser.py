@@ -525,6 +525,7 @@ def _click_verification(page, check_cancelled) -> bool:
                                 box["y"] + box["height"] / 2)
                     except PlaywrightError:
                         pass
+                    print("[i] 检测到点击式认证控件，正在点击「开始验证」", flush=True)
                     try:
                         with captcha_boost.automatic_input(page):
                             target.click(timeout=1000)
@@ -619,7 +620,28 @@ def _wait_for_sign_result(page, code, stage, check_cancelled, *, timeout_s=120) 
     page.on("response", on_response)
     try:
         check_cancelled()
-        click_visible(page, KEYPAD, "签到", timeout_ms=6000, human_path=True)
+        try:
+            click_visible(page, KEYPAD, "签到", timeout_ms=6000, human_path=True)
+        except PlaywrightTimeoutError as exc:
+            # 弹层可能在点击过程中弹出并遮住按钮，导致点击等待超时。
+            # 此时不要直接放弃：先处理验证控件，再继续等待签到结果。
+            print(f"[warn] 点击「签到」未完成（{str(exc).splitlines()[0][:120]}）", flush=True)
+            if not _captcha_visible(page):
+                return SignResult("unknown", code,
+                                  "「签到」按钮无法点击（可能未到签到时间或页面已变化），请到平台核对")
+            notify_verification()
+            handled = False
+            for _ in range(6):
+                check_cancelled()
+                if _click_verification(page, check_cancelled):
+                    handled = True
+                    stage("verification_clicked", time.time())
+                    print("[i] 已点击验证控件，等待平台确认", flush=True)
+                    break
+                page.wait_for_timeout(500)
+            if not handled:
+                print("[warn] 验证界面存在但找不到可点击控件（滑块/图片类），交还人工", flush=True)
+                require_verification()
         stage("submit", time.time())
         started = time.monotonic()
         deadline = started + timeout_s
