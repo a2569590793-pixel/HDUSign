@@ -587,20 +587,31 @@ def _wait_for_sign_result(page, code, stage, check_cancelled, *, timeout_s=120) 
             responses.append(response)
 
     verification = False
+    handed_over = False
     successful = False
 
-    def require_verification():
+    def notify_verification():
+        """Alert the user once, without giving up the automatic attempt yet."""
         nonlocal verification
-        captcha_boost.manual_takeover_for(page)
         if verification:
             return
         verification = True
         stage("verification_required", time.time())
-        print("[i] 签到等待验证：请查看浏览器并完成验证码，完成后自动核对签到结果。", flush=True)
+        print("[i] 签到等待验证：请查看浏览器；本地会先尝试自动处理，需要人工时会再提示。", flush=True)
         try:
             page.bring_to_front()
         except PlaywrightError:
             pass
+
+    def require_verification():
+        """Hand the challenge to the user; no further automatic attempt."""
+        nonlocal handed_over
+        captcha_boost.manual_takeover_for(page)
+        notify_verification()
+        if handed_over:
+            return
+        handed_over = True
+        print("[i] 自动处理验证未通过，请在浏览器中完成验证码，完成后自动核对签到结果。", flush=True)
 
     # Capture requests as well as responses so a late response to an earlier
     # submission of the same code cannot satisfy this one.
@@ -626,7 +637,9 @@ def _wait_for_sign_result(page, code, stage, check_cancelled, *, timeout_s=120) 
                             and time.monotonic() - verification_clicked_at < 3)
             visible = _captcha_visible(page)
             if visible and not click_pending:
-                # 原版点击未通过时：先尝试本地自动解题（滑块/点选/大模型兜底）
+                # 先立刻通知用户（验证界面已出现），再尝试本地自动解题；
+                # 否则解题耗时会推迟提示，用户以为程序没反应。
+                notify_verification()
                 if not local_attempted:
                     local_attempted = True
                     try:
