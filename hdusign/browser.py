@@ -844,6 +844,9 @@ REJECTED_RETRY_WINDOW_SECONDS = 45.0
 # as unknown.
 RECOVERY_TIMEOUT_SECONDS = 45
 RETRY_DEADLINE_SECONDS = 100.0
+# Initial attempt + up to two repeats while the platform keeps answering "not
+# logged in / 401 / 403"; each repeat re-logs in and reloads the page first.
+REJECTED_MAX_ATTEMPTS = 3
 # Only an explicit authentication rejection proves the platform did not record
 # a sign-in, so only that message shape may be submitted a second time.
 SESSION_REJECTED_MESSAGE = re.compile(
@@ -961,37 +964,45 @@ def serve_prepared(ctx, page, secrets: dict, directory: Path) -> None:
                 return SignResult("unknown", code, f"浏览器操作异常：{exc}")
 
         request_started = time.monotonic()
-        if not _page_usable(page):
-            # A code can arrive just after the prepared login expired.  Rebuild
-            # the page first; never type a code onto an unverified page.
-            _recover_sign_page(page, secrets)
-        elif time.time() - ready_at >= PAGE_MAX_AGE_SECONDS:
-            # Never submit on an hour-old page: the platform's verification
-            # session belongs to the page and would answer 401.
-            print("[i] 签到页已打开较久，提交前先刷新验证会话", flush=True)
-            if _recover_sign_page(page, secrets):
-                ready_at = time.time()
-        if _page_usable(page):
-            result = attempt()
-            detected = request.get("detected_at")
-            recent = (not isinstance(detected, (int, float)) or isinstance(detected, bool)
-                      or time.time() - detected <= REJECTED_RETRY_WINDOW_SECONDS)
-            in_budget = time.monotonic() - request_started <= RETRY_DEADLINE_SECONDS
-            if (result.status == "failure" and recent and in_budget and not stopped()
-                    and SESSION_REJECTED_MESSAGE.search(result.message)):
-                # The platform explicitly refused this code (typically an
-                # expired session), so nothing was signed and the same code can
-                # still be submitted once after re-authenticating.
-                print("[i] 平台以登录失效拒绝本次签到，恢复登录后重试同一签到码", flush=True)
+        detected = request.get("detected_at")
+        recent = (not isinstance(detected, (int, float)) or isinstance(detected, bool)
+                  or time.time() - detected <= REJECTED_RETRY_WINDOW_SECONDS)
+        # A class may ask for the code more than once, and the platform may
+        # reject a submission while its verification session is still settling.
+        # Only a definite rejection (401/403/not logged in) is repeated: a
+        # timeout or unknown result may already have signed the student in.
+        attempts = 0
+        while True:
+            attempts += 1
+            if not _page_usable(page):
+                # A code can arrive just after the prepared login expired, or
+                # after a failure above. Rebuild the page first; never type a
+                # code onto an unverified page.
+                _recover_sign_page(page, secrets)
+            elif time.time() - ready_at >= PAGE_MAX_AGE_SECONDS:
+                print("[i] 签到页已打开较久，提交前先刷新验证会话", flush=True)
                 if _recover_sign_page(page, secrets):
                     ready_at = time.time()
-                    result = attempt()
-                else:
-                    result = SignResult("failure", code,
-                                        f"{result.message}；自动重新登录未成功，请手动重新登录后再试")
-        else:
-            result = SignResult("failure", code,
-                                "签到页或登录态已失效，请重新登录；本次未输入或提交签到码")
+            if not _page_usable(page):
+                result = SignResult("failure", code,
+                                    "签到页或登录态已失效，请重新登录；本次未输入或提交签到码")
+                break
+            result = attempt()
+            in_budget = time.monotonic() - request_started <= RETRY_DEADLINE_SECONDS
+            retry = (result.status == "failure" and recent and in_budget
+                     and not stopped() and attempts < REJECTED_MAX_ATTEMPTS
+                     and bool(SESSION_REJECTED_MESSAGE.search(result.message)))
+            if not retry:
+                break
+            print(f"[i] 平台拒绝本次签到（{result.message or '登录失效'}），"
+                  f"准备第 {attempts + 1} 次尝试：重新登录并刷新签到页", flush=True)
+            if not _recover_sign_page(page, secrets):
+                result = SignResult("failure", code,
+                                    f"{result.message}；自动重新登录未成功，请手动重新登录后再试")
+                break
+            ready_at = time.time()
+            backoff = min(8.0, 2.0 * attempts) * random.uniform(0.8, 1.2)
+            page.wait_for_timeout(int(backoff * 1000))
         write_json(directory / f"timing-{sequence}.json", timings)
         result.write(directory / f"result-{sequence}.json")
         if stopped():
